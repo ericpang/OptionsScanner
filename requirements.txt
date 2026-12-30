@@ -1,0 +1,12 @@
+# Runtime dependencies (lean for Python 3.14 on Windows)
+python-dotenv>=1.0.0
+requests>=2.31.0
+tzdata>=2024.1
+beautifulsoup4>=4.12.0
+yfinance>=0.2.40
+
+# Local official Webull OpenAPI Python SDK
+-e ./webull-openapi-python-sdk-main
+
+# Testing
+pytest>=8.0.0

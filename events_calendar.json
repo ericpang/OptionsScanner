@@ -1,0 +1,40 @@
+{
+  "macro_events": [
+    {
+      "date": "2027-01-27",
+      "event": "FOMC",
+      "description": "FOMC rate decision (sample 2027 schedule — update with official Fed calendar)"
+    },
+    {
+      "date": "2027-02-10",
+      "event": "CPI",
+      "description": "US CPI release (sample 2027 schedule — update with official BLS calendar)"
+    },
+    {
+      "date": "2027-03-17",
+      "event": "FOMC",
+      "description": "FOMC rate decision & SEP (sample 2027 schedule)"
+    },
+    {
+      "date": "2027-03-10",
+      "event": "CPI",
+      "description": "US CPI release (sample 2027 schedule)"
+    },
+    {
+      "date": "2027-04-28",
+      "event": "FOMC",
+      "description": "FOMC rate decision (sample 2027 schedule)"
+    },
+    {
+      "date": "2027-05-12",
+      "event": "CPI",
+      "description": "US CPI release (sample 2027 schedule)"
+    },
+    {
+      "date": "2027-06-09",
+      "event": "FOMC",
+      "description": "FOMC rate decision & SEP (sample 2027 schedule)"
+    }
+  ],
+  "ticker_overrides": {}
+}
