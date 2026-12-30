@@ -167,6 +167,25 @@ class Candidate:
     notes: tuple[str, ...] = field(default_factory=tuple)
 
 
+@dataclass(frozen=True)
+class StockCandidate:
+    ticker: str
+    price: float
+    market_cap_usd: float
+    bounce_ema_label: str  # e.g. "EMA20", "EMA50", "EMA200", or "EMA20/EMA50"
+    bounce_ema_value: float
+    dist_from_ema_pct: float  # % above matched bounce EMA
+    ema_20: float
+    ema_50: float
+    ema_200: float
+    change_3d_pct: float  # % change over last 3 candles (vs open of candle -3)
+    rsi_14: float
+    avg_volume_20d: float
+    bounce_volume_ratio: float
+    quality_score: float  # 0..100 composite quality score
+    notes: tuple[str, ...] = field(default_factory=tuple)
+
+
 @dataclass
 class ScanResult:
     run_time_utc: datetime
@@ -179,3 +198,7 @@ class ScanResult:
     rejections: list[RejectionRecord]
     underlying_metrics: dict[str, UnderlyingMetrics] = field(default_factory=dict)
     stage1a_survivor_count: int = 0
+    stock_candidates: list[StockCandidate] = field(default_factory=list)
+    stock_rejections: list[RejectionRecord] = field(default_factory=list)
+    stock_scanned_count: int = 0
+    latest_ohlcv_date: date | None = None

@@ -23,6 +23,10 @@ def _split_floats(value: str) -> tuple[float, ...]:
     return tuple(float(item.strip()) for item in value.split(",") if item.strip())
 
 
+def _split_ints(value: str) -> tuple[int, ...]:
+    return tuple(int(item.strip()) for item in value.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class GeneralConfig:
     default_universe: tuple[str, ...] = ("SPY", "XSP", "QQQ", "NVDA", "AVGO")
@@ -136,12 +140,35 @@ class Stage2Config:
 
 
 @dataclass(frozen=True)
+class StockFilterConfig:
+    enabled: bool = True
+    min_market_cap_usd: float = 100_000_000_000.0
+    market_cap_cache_ttl_days: int = 7
+    bullish_candles_count: int = 3
+    require_strict_higher_closes: bool = False
+    bounce_emas: tuple[int, ...] = (20, 50, 200)
+    bounce_lookback_days: int = 5
+    ema_bounce_below_pct: float = 0.02
+    ema_bounce_above_pct: float = 0.03
+    max_distance_above_ema_pct: float = 0.06
+    require_ema50_above_ema200: bool = True
+    rsi_period: int = 14
+    rsi_min: float = 45.0
+    rsi_max: float = 70.0
+    min_avg_volume: float = 1_000_000.0
+    min_bounce_volume_ratio: float = 0.0
+    block_earnings_within_days: int = 14
+    report_top_n: int = 30
+
+
+@dataclass(frozen=True)
 class ScreenerConfig:
     general: GeneralConfig = field(default_factory=GeneralConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     webull_sg: WebullSGConfig = field(default_factory=WebullSGConfig)
     stage1: Stage1Config = field(default_factory=Stage1Config)
     stage2: Stage2Config = field(default_factory=Stage2Config)
+    stock_filter: StockFilterConfig = field(default_factory=StockFilterConfig)
     config_path: str = "config.ini"
 
     def is_index_or_etf(self, ticker: str) -> bool:
@@ -218,6 +245,7 @@ def load_config(
     w = parser["webull_sg"] if parser.has_section("webull_sg") else {}
     s1 = parser["stage1"] if parser.has_section("stage1") else {}
     s2 = parser["stage2"] if parser.has_section("stage2") else {}
+    sf = parser["stock_filter"] if parser.has_section("stock_filter") else {}
 
     def _get(section, key: str, default: str) -> str:
         return section.get(key, default) if hasattr(section, "get") else default
@@ -376,11 +404,33 @@ def load_config(
         ),
     )
 
+    stock_filter = StockFilterConfig(
+        enabled=_get_bool(sf, "enabled", True),
+        min_market_cap_usd=_get_float(sf, "min_market_cap_usd", 100_000_000_000.0),
+        market_cap_cache_ttl_days=max(0, _get_int(sf, "market_cap_cache_ttl_days", 7)),
+        bullish_candles_count=max(1, _get_int(sf, "bullish_candles_count", 3)),
+        require_strict_higher_closes=_get_bool(sf, "require_strict_higher_closes", False),
+        bounce_emas=_split_ints(_get(sf, "bounce_emas", "20,50,200")),
+        bounce_lookback_days=max(1, _get_int(sf, "bounce_lookback_days", 5)),
+        ema_bounce_below_pct=_get_float(sf, "ema_bounce_below_pct", 0.02),
+        ema_bounce_above_pct=_get_float(sf, "ema_bounce_above_pct", 0.03),
+        max_distance_above_ema_pct=_get_float(sf, "max_distance_above_ema_pct", 0.06),
+        require_ema50_above_ema200=_get_bool(sf, "require_ema50_above_ema200", True),
+        rsi_period=max(2, _get_int(sf, "rsi_period", 14)),
+        rsi_min=_get_float(sf, "rsi_min", 45.0),
+        rsi_max=_get_float(sf, "rsi_max", 70.0),
+        min_avg_volume=_get_float(sf, "min_avg_volume", 1_000_000.0),
+        min_bounce_volume_ratio=_get_float(sf, "min_bounce_volume_ratio", 0.0),
+        block_earnings_within_days=max(0, _get_int(sf, "block_earnings_within_days", 14)),
+        report_top_n=max(0, _get_int(sf, "report_top_n", 30)),
+    )
+
     return ScreenerConfig(
         general=general,
         output=output,
         webull_sg=webull_sg,
         stage1=stage1,
         stage2=stage2,
+        stock_filter=stock_filter,
         config_path=str(cfg_file),
     )

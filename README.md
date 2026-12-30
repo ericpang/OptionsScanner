@@ -147,7 +147,7 @@ python -m pip install -e .\webull-openapi-python-sdk-main
 
 ### Configuration
 
-- **`config.ini`**: Controls universe (`default_universe = sp500`), provider (`default_provider = webull`), account equity, DTE windows (**default `25–50` days**), no-earnings-before-DTE filter (`block_earnings = true`), volatility edge, IVR cold-start fallback (1-year HV percentile), directional ADX guardrails, Stage-2 liquidity/delta/spread caps, batch/rate-limit settings, and report formatting (`results/YYYYMMDD_HHMMSS.txt`).
+- **`config.ini`**: Controls universe (`default_universe = sp500`), provider (`default_provider = webull`), account equity, DTE windows (**default `25–50` days**), no-earnings-before-DTE filter (`block_earnings = true`), volatility edge, IVR cold-start fallback (1-year HV percentile), directional ADX guardrails, Stage-2 liquidity/delta/spread caps, batch/rate-limit settings, `[stock_filter]` rules (S&P 500 `$100B+` EMA-bounce swing filter), and report formatting (`results/YYYYMMDD_HHMMSS.txt`).
   - *Macro events note:* `block_macro_events = false` by default because FOMC/CPI occur every 4–6 weeks and would block most 30–50 DTE expirations. Set `true` for shorter-DTE scans.
   - *Stage-2 note:* Defaults use `min_credit_to_width = 0.10` and `expected_move_multiplier = 0.85` so Black-Scholes-priced `0.10–0.20` delta spreads and `0.15–0.30` delta puts qualify cleanly. Raise them in `config.ini` for stricter screening.
 - **`events_calendar.json`**: Maintain upcoming FOMC/CPI macro dates and any manual ticker overrides (`EARNINGS` / `EX_DIVIDEND`).
@@ -175,13 +175,20 @@ python main.py --refresh-sp500 --top-n 0 --export-json results/latest.json
 
 # 7. Filter specific strategies, DTE range, or custom account equity
 python main.py --dry-run --strategies sell_put_spread,sell_call_spread --dte-min 25 --dte-max 50 --account-equity 250000
+
+# 8. Run only the S&P 500 large-cap EMA-bounce stock filter (no option-chain calls)
+python main.py --provider yfinance-fallback --stocks-only
+
+# 9. Run options scanner without the stock filter section
+python main.py --provider webull --no-stock-filter
 ```
 
 ### Output Reports
 
 - Every run writes a timestamped report to **`results/YYYYMMDD_HHMMSS.txt`** (in `Asia/Singapore` time).
 - Candidates are grouped in order (**Sell Put**, **Sell Put Spread**, **Sell Call Spread**) and ranked by **descending POP%** within each group.
-- The bottom of each report includes an audit/rejection summary, disclaimer, and a copy-paste-ready **`FILTERED TICKERS (N):`** section listing all unique qualifying tickers as a comma-separated string.
+- Directly below the options tables, **Section 3: S&P 500 STOCKS FILTER** lists qualifying large-cap stocks (`MktCap >= $100B`, `Price >= EMA200`, bouncing near `EMA20`/`EMA50`/`EMA200`, last `3` daily candles bullish, `EMA50 >= EMA200`, `RSI(14) 45–70`, bounce volume ratio `>= 0.85`, no earnings within `14d`) ranked by quality score, along with a comma-separated **`FILTERED STOCKS (M):`** list.
+- The bottom of each report includes an options audit/rejection summary, disclaimer, and a copy-paste-ready **`FILTERED TICKERS (N):`** section listing all unique qualifying options tickers as a comma-separated string.
 
 ### Running Tests
 

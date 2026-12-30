@@ -170,6 +170,42 @@ def calc_ema(closes: Sequence[float], period: int = 200) -> float | None:
     return ema
 
 
+def calc_ema_series(closes: Sequence[float], period: int) -> list[float | None]:
+    """Return an EMA series aligned with `closes` (None before index `period - 1`)."""
+    n = len(closes)
+    out: list[float | None] = [None] * n
+    if n < period or period <= 0:
+        return out
+    k = 2.0 / (period + 1.0)
+    ema = sum(closes[:period]) / period
+    out[period - 1] = ema
+    for i in range(period, n):
+        ema = (closes[i] - ema) * k + ema
+        out[i] = ema
+    return out
+
+
+def calc_rsi(closes: Sequence[float], period: int = 14) -> float | None:
+    """Wilder-smoothed RSI (0..100)."""
+    if len(closes) < period + 1 or period <= 0:
+        return None
+    gains: list[float] = []
+    losses: list[float] = []
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(0.0, diff))
+        losses.append(max(0.0, -diff))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss <= 1e-12:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
 def calc_atr_pct(bars: Sequence[OHLCVBar], period: int = 14) -> float | None:
     if len(bars) < period + 1 or period <= 0:
         return None

@@ -266,22 +266,32 @@ class WebullSingaporeProvider(MarketDataProvider):
         self.cfg = cfg
         self._adapter = _WebullSGClientAdapter(cfg, data_client=data_client)
         self._snapshot_limiter = rate_limiter or _RateLimiter(cfg.option_snapshot_rpm)
+        self._contracts_limiter = rate_limiter or _RateLimiter(cfg.option_snapshot_rpm)
         self._ohlcv_fallback = (
             YFinanceFallbackProvider(risk_free_rate=risk_free_rate, batch_size=ohlcv_batch_size)
             if cfg.use_yfinance_ohlcv_fallback
             else None
         )
         self._spot_cache: dict[str, float] = {}
-        self._warned_ohlcv_fallback = False
+        self._bars_unsubscribed = False
+        self._options_unsubscribed = False
+        self._warned_keys: set[str] = set()
         self._warn_lock = threading.Lock()
         # Validate eagerly so missing keys fail fast with actionable setup instructions.
         self._adapter.validate_credentials()
 
-    def _warn_once(self, message: str) -> None:
+    def _warn_once(self, message: str, key: str = "ohlcv_fallback") -> None:
         with self._warn_lock:
-            if not self._warned_ohlcv_fallback:
-                self._warned_ohlcv_fallback = True
+            if key not in self._warned_keys:
+                self._warned_keys.add(key)
                 self.warnings.append(message)
+
+    @staticmethod
+    def _is_unsubscribed_error(exc: Exception | int | str) -> bool:
+        if isinstance(exc, int):
+            return exc == 403
+        text = str(exc).upper()
+        return "MARKET_DATA_NOT_SUBSCRIBED" in text or "HTTP STATUS: 403" in text or "HTTP 403" in text
 
     def _parse_batch_bars_response(
         self,
@@ -367,6 +377,11 @@ class WebullSingaporeProvider(MarketDataProvider):
         )
         for start in range(0, len(canonical_list), batch_sz):
             chunk = canonical_list[start : start + batch_sz]
+            if self._bars_unsubscribed:
+                if self._ohlcv_fallback is not None:
+                    missing.extend(chunk)
+                    continue
+                raise ProviderError("STOCK_NOT_SUBSCRIBED: Webull SG stock quotes not subscribed")
             try:
                 resp = dc.market_data.get_batch_history_bar(
                     symbols=chunk,
@@ -375,10 +390,11 @@ class WebullSingaporeProvider(MarketDataProvider):
                     count=count_str,
                     adjust_type="AFTER_ADJ",
                 )
-                if getattr(resp, "status_code", 0) != 200:
-                    raise ProviderError(
-                        f"get_batch_history_bar HTTP {getattr(resp, 'status_code', 'err')}"
-                    )
+                status = getattr(resp, "status_code", 0)
+                if status != 200:
+                    if status == 403:
+                        self._bars_unsubscribed = True
+                    raise ProviderError(f"get_batch_history_bar HTTP {status}")
                 parsed_chunk = self._parse_batch_bars_response(resp.json(), chunk, lookback_days)
                 for sym, bars in parsed_chunk.items():
                     out[sym] = bars
@@ -387,10 +403,13 @@ class WebullSingaporeProvider(MarketDataProvider):
                     if sym not in parsed_chunk:
                         missing.append(sym)
             except Exception as exc:
+                if self._is_unsubscribed_error(exc):
+                    self._bars_unsubscribed = True
                 if self._ohlcv_fallback is not None:
                     self._warn_once(
                         f"Webull SG stock bars request fell back to yfinance ({exc}). "
-                        "Live option chains remain strictly on Webull SG."
+                        "Live option chains remain strictly on Webull SG.",
+                        key="ohlcv_fallback",
                     )
                     missing.extend(chunk)
                 else:
@@ -438,6 +457,7 @@ class WebullSingaporeProvider(MarketDataProvider):
         pagination_key: str | None = None
 
         for _ in range(_MAX_CONTRACT_PAGES):
+            self._contracts_limiter.acquire()
             resp = dc.instrument.list_option_contracts(
                 category="US_OPTION",
                 underlying_symbols=ticker,
@@ -516,6 +536,10 @@ class WebullSingaporeProvider(MarketDataProvider):
         batch_sz = max(1, min(20, self.cfg.option_snapshot_batch_size))
         total_batches = math.ceil(len(occ_symbols) / batch_sz) if occ_symbols else 0
         for b_idx, start in enumerate(range(0, len(occ_symbols), batch_sz), start=1):
+            if self._options_unsubscribed:
+                raise ProviderError(
+                    "US_OPTION_NOT_SUBSCRIBED: Webull SG API key lacks US_OPTION (OPRA) subscription."
+                )
             batch = occ_symbols[start : start + batch_sz]
             if total_batches > 2:
                 label = f"{ticker}: " if ticker else ""
@@ -525,14 +549,41 @@ class WebullSingaporeProvider(MarketDataProvider):
                     flush=True,
                 )
             self._snapshot_limiter.acquire()
-            resp = dc.option_market_data.get_option_snapshot(
-                symbols=batch,
-                category="US_OPTION",
-            )
-            if getattr(resp, "status_code", 0) != 200:
-                raise ProviderError(
-                    f"get_option_snapshot HTTP {getattr(resp, 'status_code', 'err')}"
+            try:
+                resp = dc.option_market_data.get_option_snapshot(
+                    symbols=batch,
+                    category="US_OPTION",
                 )
+                status = getattr(resp, "status_code", 0)
+                if status != 200:
+                    if status == 403:
+                        self._options_unsubscribed = True
+                        self._warn_once(
+                            "Webull SG API key is not subscribed to US_OPTION (OPRA) market data "
+                            "(HTTP 403 MARKET_DATA_NOT_SUBSCRIBED). Subscribing to US Options quotes "
+                            "on Webull SG OpenAPI is required for live option scans; skipping remaining "
+                            "option-chain requests in this run.",
+                            key="options_unsubscribed",
+                        )
+                        raise ProviderError(
+                            "US_OPTION_NOT_SUBSCRIBED: Webull SG API key lacks US_OPTION (OPRA) subscription (HTTP 403)."
+                        )
+                    raise ProviderError(f"get_option_snapshot HTTP {status}")
+            except ProviderError:
+                raise
+            except Exception as exc:
+                if self._is_unsubscribed_error(exc):
+                    self._options_unsubscribed = True
+                    self._warn_once(
+                        "Webull SG API key is not subscribed to US_OPTION (OPRA) market data "
+                        "(HTTP 403 MARKET_DATA_NOT_SUBSCRIBED). Skipping remaining option-chain "
+                        "requests in this run.",
+                        key="options_unsubscribed",
+                    )
+                    raise ProviderError(
+                        f"US_OPTION_NOT_SUBSCRIBED: {exc}"
+                    ) from exc
+                raise ProviderError(f"get_option_snapshot failed: {exc}") from exc
             items = _unwrap_payload(resp.json())
             if isinstance(items, dict):
                 items = items.get("snapshots") or items.get("items") or items.get("list") or [items]
@@ -553,6 +604,10 @@ class WebullSingaporeProvider(MarketDataProvider):
         max_dte: int,
         as_of_date: date,
     ) -> list[OptionContract]:
+        if self._options_unsubscribed:
+            raise ProviderError(
+                "US_OPTION_NOT_SUBSCRIBED: Webull SG API key lacks US_OPTION (OPRA) subscription."
+            )
         sym = ticker.upper().strip()
         dc = self._adapter.get_data_client()
         contract_metas = self._list_option_contracts(dc, sym, min_dte, max_dte, as_of_date)
@@ -701,3 +756,24 @@ class WebullSingaporeProvider(MarketDataProvider):
                 elif ev.event_type == "EX_DIVIDEND" and not found_dividends:
                     _add_event(ev.event_type, ev.event_date, ev.description)
         return events
+
+    def get_market_cap(self, ticker: str) -> float | None:
+        sym = ticker.upper().strip()
+        try:
+            dc = self._adapter.get_data_client()
+            resp = dc.fundamentals.get_financials_indicators(sym, "US_STOCK")
+            if getattr(resp, "status_code", 0) == 200:
+                payload = _unwrap_payload(resp.json())
+                candidates = payload if isinstance(payload, list) else [payload]
+                for item in candidates:
+                    if not isinstance(item, dict):
+                        continue
+                    for key in ("market_cap", "marketCap", "market_value", "total_market_val"):
+                        val = _safe_float(item.get(key), default=None)
+                        if val is not None and val > 0:
+                            return val
+        except Exception:
+            pass
+        if self._ohlcv_fallback is not None:
+            return self._ohlcv_fallback.get_market_cap(sym)
+        return None

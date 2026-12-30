@@ -18,10 +18,11 @@ class _MockProfile:
     base_rv: float
     atm_iv: float
     avg_volume: float
-    trend: str  # "uptrend", "below_ema_resistance", "uptrend_at_resistance", "downtrend_freefall"
+    trend: str  # "uptrend", "below_ema_resistance", "uptrend_at_resistance", "ema_bounce_bullish"
     strike_step: float
     is_index_etf: bool
     spread_tightness: float = 0.04  # approx relative half-spread on liquid strikes
+    market_cap_usd: float | None = None
 
 
 _DEFAULT_PROFILES: dict[str, _MockProfile] = {
@@ -64,6 +65,7 @@ _DEFAULT_PROFILES: dict[str, _MockProfile] = {
         strike_step=1.0,
         is_index_etf=False,
         spread_tightness=0.025,
+        market_cap_usd=3_200_000_000_000.0,
     ),
     "AVGO": _MockProfile(
         spot=175.0,
@@ -74,6 +76,40 @@ _DEFAULT_PROFILES: dict[str, _MockProfile] = {
         strike_step=2.5,
         is_index_etf=False,
         spread_tightness=0.025,
+        market_cap_usd=820_000_000_000.0,
+    ),
+    "AAPL": _MockProfile(
+        spot=238.0,
+        base_rv=0.19,
+        atm_iv=0.25,
+        avg_volume=48_000_000,
+        trend="ema_bounce_bullish",
+        strike_step=2.5,
+        is_index_etf=False,
+        spread_tightness=0.025,
+        market_cap_usd=3_600_000_000_000.0,
+    ),
+    "MSFT": _MockProfile(
+        spot=422.0,
+        base_rv=0.18,
+        atm_iv=0.24,
+        avg_volume=22_000_000,
+        trend="ema_bounce_bullish",
+        strike_step=2.5,
+        is_index_etf=False,
+        spread_tightness=0.025,
+        market_cap_usd=3_100_000_000_000.0,
+    ),
+    "SMALLCAP": _MockProfile(
+        spot=62.0,
+        base_rv=0.22,
+        atm_iv=0.28,
+        avg_volume=4_500_000,
+        trend="ema_bounce_bullish",
+        strike_step=1.0,
+        is_index_etf=False,
+        spread_tightness=0.03,
+        market_cap_usd=25_000_000_000.0,
     ),
 }
 
@@ -86,6 +122,7 @@ def _profile_for_ticker(ticker: str) -> _MockProfile:
     spot = round(80.0 + (digest % 220), 2)
     base_rv = 0.18 + ((digest >> 8) % 20) * 0.01
     atm_iv = base_rv + 0.07
+    mcap_b = 60.0 + ((digest >> 16) % 191)  # $60B .. $250B
     return _MockProfile(
         spot=spot,
         base_rv=base_rv,
@@ -95,6 +132,7 @@ def _profile_for_ticker(ticker: str) -> _MockProfile:
         strike_step=1.0 if spot < 200 else 2.5,
         is_index_etf=False,
         spread_tightness=0.025,
+        market_cap_usd=mcap_b * 1_000_000_000.0,
     )
 
 
@@ -147,6 +185,56 @@ class MockMarketDataProvider(MarketDataProvider):
                 + 0.45 * math.cos(i * 1.47)
                 + 0.35 * math.sin(i * 2.31)
             ) * daily_sigma
+
+        if prof.trend == "ema_bounce_bullish":
+            # Steady uptrend (EMA50 > EMA200), pullback touching EMA20/EMA50,
+            # followed by 3 clean bullish candles bouncing up with healthy RSI (~55-62).
+            raw_closes: list[float] = [prof.spot * 0.78]
+            for i in range(1, n):
+                if i < n - 12:
+                    drift = 0.00105
+                    vol_mult = 0.70 + 0.55 * (0.5 + 0.5 * math.sin(i / 21.0))
+                    raw_closes.append(raw_closes[-1] * math.exp(drift + _swing(i) * vol_mult))
+                elif i < n - 3:
+                    # Controlled pullback right down to EMA20/EMA50 support
+                    raw_closes.append(raw_closes[-1] * 0.9945)
+                else:
+                    # 3 consecutive bullish bounce days
+                    raw_closes.append(raw_closes[-1] * 1.0085)
+
+            scale = prof.spot / raw_closes[-1]
+            closes = [c * scale for c in raw_closes]
+            bars: list[OHLCVBar] = []
+            for i, (dt, close_px) in enumerate(zip(dates, closes)):
+                prev_c = closes[i - 1] if i > 0 else close_px
+                if i >= n - 3:
+                    open_px = close_px * 0.9940
+                    low_px = open_px * 0.9970
+                    high_px = close_px * 1.0020
+                    vol_px = prof.avg_volume * 1.15
+                elif i >= n - 5:
+                    open_px = prev_c
+                    low_px = min(open_px, close_px) * 0.9930
+                    high_px = max(open_px, close_px) * 1.0040
+                    vol_px = prof.avg_volume
+                else:
+                    open_px = prev_c
+                    wick_up = close_px * max(0.002, daily_sigma * (0.35 + 0.45 * (0.5 + 0.5 * math.sin(i * 1.73))))
+                    wick_dn = close_px * max(0.002, daily_sigma * (0.35 + 0.45 * (0.5 + 0.5 * math.cos(i * 1.91))))
+                    high_px = max(close_px, open_px) + wick_up
+                    low_px = min(close_px, open_px) - wick_dn
+                    vol_px = prof.avg_volume
+                bars.append(
+                    OHLCVBar(
+                        date=dt,
+                        open=round(open_px, 4),
+                        high=round(high_px, 4),
+                        low=round(low_px, 4),
+                        close=round(close_px, 4),
+                        volume=vol_px,
+                    )
+                )
+            return bars[-lookback_days:] if len(bars) > lookback_days else bars
 
         if prof.trend == "uptrend":
             # Smooth uptrend above EMA200 with realistic pullback off 20d high
@@ -285,3 +373,9 @@ class MockMarketDataProvider(MarketDataProvider):
 
     def get_ticker_events(self, ticker: str) -> list[MarketEvent]:
         return list(self._ticker_events.get(ticker.upper(), []))
+
+    def get_market_cap(self, ticker: str) -> float | None:
+        prof = _profile_for_ticker(ticker)
+        if prof.is_index_etf:
+            return None
+        return prof.market_cap_usd

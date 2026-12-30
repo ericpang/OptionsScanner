@@ -68,3 +68,7 @@ class MarketDataProvider(ABC):
     @abstractmethod
     def get_ticker_events(self, ticker: str) -> list[MarketEvent]:
         """Return known ticker-specific events (EARNINGS, EX_DIVIDEND)."""
+
+    def get_market_cap(self, ticker: str) -> float | None:
+        """Return underlying market capitalization in USD, or None if unavailable/ETF."""
+        return None

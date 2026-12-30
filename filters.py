@@ -722,11 +722,16 @@ class OptionsScreenerEngine:
         max_stale_date = expected_latest - timedelta(days=max(0, self.cfg.general.ohlcv_cache_max_age_days - 1))
 
         missing_or_stale: list[str] = []
+        exclude_mock = self.provider.name != "mock"
         if use_cache and self.cache is not None:
             for ticker in tickers:
-                latest_dt = self.cache.get_latest_bar_date(ticker, interval="1d")
+                latest_dt = self.cache.get_latest_bar_date(
+                    ticker, interval="1d", exclude_mock=exclude_mock
+                )
                 if latest_dt is not None and latest_dt >= max_stale_date:
-                    cached_bars = self.cache.get_ohlcv(ticker, limit=300, interval="1d")
+                    cached_bars = self.cache.get_ohlcv(
+                        ticker, limit=300, interval="1d", exclude_mock=exclude_mock
+                    )
                     if len(cached_bars) >= min_bars:
                         bars_map[ticker] = cached_bars
                         # Prime yfinance spot cache if supported so option chains avoid re-fetching bars
@@ -747,7 +752,9 @@ class OptionsScreenerEngine:
             for ticker, bars in fetched.items():
                 bars_map[ticker] = bars
                 if self.cache is not None:
-                    self.cache.upsert_ohlcv(ticker, bars, interval="1d")
+                    self.cache.upsert_ohlcv(
+                        ticker, bars, interval="1d", source=self.provider.name
+                    )
 
         return bars_map
 
@@ -774,12 +781,14 @@ class OptionsScreenerEngine:
         strategies: Sequence[StrategyType],
         run_time_utc: datetime | None = None,
         use_cache: bool = True,
+        run_options: bool = True,
+        run_stock_filter_flag: bool | None = None,
     ) -> ScanResult:
         now_utc = run_time_utc or datetime.now(timezone.utc)
         market_tz = ZoneInfo(self.cfg.general.market_timezone)
         as_of_date = now_utc.astimezone(market_tz).date()
 
-        ordered_strategies = [st for st in STRATEGY_DISPLAY_ORDER if st in strategies]
+        ordered_strategies = [st for st in STRATEGY_DISPLAY_ORDER if st in strategies] if run_options else []
         tickers = list(dict.fromkeys(sym.upper().strip() for sym in universe if sym.strip()))
         verbose = len(tickers) > 10
 
@@ -789,45 +798,63 @@ class OptionsScreenerEngine:
             st: [] for st in ordered_strategies
         }
         metrics_by_ticker: dict[str, UnderlyingMetrics] = {}
+        cached_events_map: dict[str, list[MarketEvent]] = {}
 
         # ---------------- PASS 1: Batch OHLCV + Stage-1A Pre-Filter ----------------
         bars_map = self._load_ohlcv_batch(tickers, as_of_date, use_cache=use_cache)
+        latest_ohlcv_date = max(
+            (bars[-1].date for bars in bars_map.values() if bars),
+            default=None,
+        )
+        exclude_mock = self.provider.name != "mock"
 
         survivors: dict[str, tuple[list[OHLCVBar], list[float], dict[str, float | bool | list[float]], list[StrategyType]]] = {}
-        for ticker in tickers:
-            bars = bars_map.get(ticker)
-            if not bars:
-                for st in ordered_strategies:
-                    rejections.append(
-                        RejectionRecord("STAGE_1", ticker, st.value, "DATA_FETCH_ERROR", "No OHLCV bars returned")
-                    )
-                continue
+        if run_options and ordered_strategies:
+            for ticker in tickers:
+                bars = bars_map.get(ticker)
+                if not bars:
+                    for st in ordered_strategies:
+                        rejections.append(
+                            RejectionRecord("STAGE_1", ticker, st.value, "DATA_FETCH_ERROR", "No OHLCV bars returned")
+                        )
+                    continue
 
-            iv_history = self.cache.get_iv_history(ticker, limit=252) if self.cache is not None else []
-            try:
-                pre = compute_ohlcv_precheck_metrics(ticker, bars, iv_history, self.cfg.stage1)
-            except ValueError as exc:
-                for st in ordered_strategies:
-                    rejections.append(
-                        RejectionRecord("STAGE_1", ticker, st.value, "METRICS_ERROR", str(exc))
-                    )
-                continue
+                iv_history = (
+                    self.cache.get_iv_history(ticker, limit=252, exclude_mock=exclude_mock)
+                    if self.cache is not None
+                    else []
+                )
+                try:
+                    pre = compute_ohlcv_precheck_metrics(ticker, bars, iv_history, self.cfg.stage1)
+                except ValueError as exc:
+                    for st in ordered_strategies:
+                        rejections.append(
+                            RejectionRecord("STAGE_1", ticker, st.value, "METRICS_ERROR", str(exc))
+                        )
+                    continue
 
-            passed_strats = [
-                st
-                for st in ordered_strategies
-                if self._check_stage1a_ohlcv(ticker, st, pre, rejections)
-            ]
-            if passed_strats:
-                survivors[ticker] = (bars, iv_history, pre, passed_strats)
+                passed_strats = [
+                    st
+                    for st in ordered_strategies
+                    if self._check_stage1a_ohlcv(ticker, st, pre, rejections)
+                ]
+                if passed_strats:
+                    survivors[ticker] = (bars, iv_history, pre, passed_strats)
 
-        stage1a_count = len(survivors)
-        if verbose:
-            print(
-                f"[Pass 1] Loaded OHLCV for {len(bars_map)}/{len(tickers)} tickers; "
-                f"{stage1a_count} survived Stage-1A pre-filter.",
-                file=sys.stderr,
-            )
+            stage1a_count = len(survivors)
+            if verbose:
+                print(
+                    f"[Pass 1] Loaded OHLCV for {len(bars_map)}/{len(tickers)} tickers; "
+                    f"{stage1a_count} survived Stage-1A pre-filter.",
+                    file=sys.stderr,
+                )
+        else:
+            stage1a_count = 0
+            if verbose:
+                print(
+                    f"[Pass 1] Loaded OHLCV for {len(bars_map)}/{len(tickers)} tickers (stocks-only mode).",
+                    file=sys.stderr,
+                )
 
         # -------- PASS 2: Option Chains + Stage-1B + Stage-2 (Survivors Only) --------
         chain_results: dict[str, tuple[list[OptionContract], list[MarketEvent], Exception | None]] = {}
@@ -888,10 +915,17 @@ class OptionsScreenerEngine:
         for ticker in survivor_list:
             bars, iv_history, pre, passed_strats = survivors[ticker]
             chain, provider_events, err = chain_results[ticker]
+            if err is None:
+                cached_events_map[ticker] = list(provider_events)
             if err is not None:
+                code = (
+                    "WEBULL_OPTION_UNSUBSCRIBED"
+                    if "US_OPTION_NOT_SUBSCRIBED" in str(err)
+                    else "DATA_FETCH_ERROR"
+                )
                 for st in passed_strats:
                     rejections.append(
-                        RejectionRecord("STAGE_1", ticker, st.value, "DATA_FETCH_ERROR", str(err))
+                        RejectionRecord("STAGE_1", ticker, st.value, code, str(err))
                     )
                 continue
 
@@ -993,6 +1027,34 @@ class OptionsScreenerEngine:
                 key=lambda c: (-c.pop, -c.est_roc, -c.iv_minus_rv_pts, c.ticker, c.expiration)
             )
 
+        # ---------------- PASS 3: S&P 500 Stocks Filter (reuses Pass-1 OHLCV) ----------------
+        do_stock_filter = (
+            self.cfg.stock_filter.enabled
+            if run_stock_filter_flag is None
+            else run_stock_filter_flag
+        )
+        stock_candidates = []
+        stock_rejections: list[RejectionRecord] = []
+        stock_scanned_count = 0
+        if do_stock_filter:
+            from stock_filter import run_stock_filter
+
+            stock_candidates, stock_rejections, stock_scanned_count = run_stock_filter(
+                tickers=tickers,
+                bars_map=bars_map,
+                cfg=self.cfg,
+                provider=self.provider,
+                cache=self.cache,
+                as_of_date=as_of_date,
+                ticker_event_overrides=self.ticker_event_overrides,
+                cached_events_map=cached_events_map,
+            )
+            if verbose:
+                print(
+                    f"[Stock Filter] Qualified {len(stock_candidates)} / {stock_scanned_count} non-ETF stock(s).",
+                    file=sys.stderr,
+                )
+
         return ScanResult(
             run_time_utc=now_utc,
             provider_name=self.provider.name,
@@ -1004,4 +1066,8 @@ class OptionsScreenerEngine:
             rejections=rejections,
             underlying_metrics=metrics_by_ticker,
             stage1a_survivor_count=stage1a_count,
+            stock_candidates=stock_candidates,
+            stock_rejections=stock_rejections,
+            stock_scanned_count=stock_scanned_count,
+            latest_ohlcv_date=latest_ohlcv_date,
         )

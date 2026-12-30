@@ -54,6 +54,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Bypass SQLite OHLCV freshness cache and re-download bars",
     )
     parser.add_argument(
+        "--no-stock-filter",
+        action="store_true",
+        help="Disable the S&P 500 large-cap EMA-bounce stock filter",
+    )
+    parser.add_argument(
+        "--stocks-only",
+        action="store_true",
+        help="Run only the S&P 500 stock filter (skip option-chain API calls)",
+    )
+    parser.add_argument(
         "--strategies",
         default=None,
         help="Comma-separated subset of: sell_put,sell_put_spread,sell_call_spread",
@@ -210,13 +220,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
-    with MarketCacheStore(cfg.general.cache_db_path) as cache:
+    # Never persist --dry-run / mock provider data into the live disk cache
+    cache_target = (
+        ":memory:"
+        if (args.dry_run or provider.name == "mock")
+        else cfg.general.cache_db_path
+    )
+    with MarketCacheStore(cache_target) as cache:
         engine = OptionsScreenerEngine(cfg=cfg, provider=provider, cache=cache)
         result = engine.run(
             universe=universe,
             strategies=strategies,
             run_time_utc=run_time_utc,
             use_cache=not args.no_cache,
+            run_options=not args.stocks_only,
+            run_stock_filter_flag=(False if args.no_stock_filter else (True if args.stocks_only else None)),
         )
 
     report_text = format_report(result, cfg)
@@ -235,9 +253,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         export_json(result, args.export_json)
 
     total_qualified = sum(len(v) for v in result.candidates_by_strategy.values())
-    print(f"Scan complete ({result.provider_name}). Qualified candidates: {total_qualified}")
+    print(f"Scan complete ({result.provider_name}). Qualified options candidates: {total_qualified}")
     for st in result.strategies:
         print(f"  - {st.display_name}: {len(result.candidates_by_strategy.get(st, []))}")
+    if result.stock_scanned_count > 0 or result.stock_candidates:
+        print(f"  - S&P 500 Stock Filter: {len(result.stock_candidates)} / {result.stock_scanned_count}")
     print(f"Report saved to: {output_path}")
     return 0
 

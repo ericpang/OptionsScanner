@@ -322,3 +322,23 @@ class YFinanceFallbackProvider(MarketDataProvider):
                 pass
 
         return events
+
+    def get_market_cap(self, ticker: str) -> float | None:
+        yf = self._import_yf()
+        sym = _normalize_yf_symbol(ticker)
+        try:
+            tk = yf.Ticker(sym)
+            fast = getattr(tk, "fast_info", None)
+            if fast is not None:
+                mcap = fast.get("marketCap") if hasattr(fast, "get") else getattr(fast, "market_cap", None)
+                val = _safe_float(mcap, default=0.0)
+                if val > 0:
+                    return val
+            info = getattr(tk, "info", None)
+            if isinstance(info, dict):
+                val = _safe_float(info.get("marketCap"), default=0.0)
+                if val > 0:
+                    return val
+        except Exception:
+            return None
+        return None

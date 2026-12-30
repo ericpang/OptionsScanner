@@ -232,3 +232,68 @@ def test_get_ticker_events_merges_yfinance_earnings_when_webull_earnings_missing
         ("EX_DIVIDEND", date(2027, 2, 7)),
         ("EARNINGS", date(2027, 1, 29)),
     }
+
+
+def test_option_snapshot_403_trips_circuit_breaker() -> None:
+    from providers.base import ProviderError
+
+    fake = _FakeDataClient()
+    as_of = date(2026, 12, 30)
+    fake.contract_pages = [
+        {
+            "data": [
+                {
+                    "symbol": "AAPL270129P00300000",
+                    "expiration_date": "2027-01-29",
+                    "option_type": "PUT",
+                    "strike_price": "300",
+                    "tradable_status": "OC",
+                }
+            ]
+        }
+    ]
+    snap_calls = 0
+
+    def _forbidden_snapshot(symbols, category):
+        nonlocal snap_calls
+        snap_calls += 1
+        return _FakeResponse(403, {"error_code": "MARKET_DATA_NOT_SUBSCRIBED"})
+
+    fake.option_market_data = SimpleNamespace(get_option_snapshot=_forbidden_snapshot)
+    provider = WebullSingaporeProvider(
+        WebullSGConfig(option_snapshot_rpm=6000),
+        data_client=fake,
+        rate_limiter=_RateLimiter(6000),
+    )
+
+    with pytest.raises(ProviderError, match="US_OPTION_NOT_SUBSCRIBED"):
+        provider.get_option_chain("AAPL", 21, 50, as_of)
+    # Second ticker must fail fast without hitting list_option_contracts or get_option_snapshot again
+    with pytest.raises(ProviderError, match="US_OPTION_NOT_SUBSCRIBED"):
+        provider.get_option_chain("MSFT", 21, 50, as_of)
+    assert snap_calls == 1
+    assert len(fake.contract_calls) == 1
+    assert any("US_OPTION" in w for w in provider.warnings)
+
+
+def test_stock_bars_403_trips_circuit_breaker_and_routes_to_fallback() -> None:
+    fake = _FakeDataClient()
+    bar_calls = 0
+
+    def _forbidden_bars(**kwargs):
+        nonlocal bar_calls
+        bar_calls += 1
+        return _FakeResponse(403, {"error_code": "MARKET_DATA_NOT_SUBSCRIBED"})
+
+    fake.market_data = SimpleNamespace(get_batch_history_bar=_forbidden_bars)
+    provider = WebullSingaporeProvider(
+        WebullSGConfig(bars_batch_size=1, use_yfinance_ohlcv_fallback=True),
+        data_client=fake,
+    )
+    sample = OHLCVBar(date(2026, 12, 29), 100.0, 102.0, 99.0, 101.0, 1_000_000.0)
+    provider._ohlcv_fallback.get_ohlcv_bulk = lambda syms, lookback_days=300: {s: [sample] for s in syms}  # type: ignore[method-assign]
+
+    out = provider.get_ohlcv_bulk(["AAPL", "MSFT", "AVGO"])
+    assert bar_calls == 1  # subsequent chunks bypassed Webull immediately
+    assert set(out.keys()) == {"AAPL", "MSFT", "AVGO"}
+    assert provider.warnings

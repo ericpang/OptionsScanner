@@ -12,7 +12,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from config import OutputConfig, ScreenerConfig
-from models import STRATEGY_DISPLAY_ORDER, Candidate, ScanResult, StrategyType
+from models import STRATEGY_DISPLAY_ORDER, Candidate, ScanResult, StockCandidate, StrategyType
 
 DISCLAIMER = "Educational screening output only; not financial or tax advice."
 
@@ -99,6 +99,50 @@ def _format_candidate_table(candidates: list[Candidate]) -> list[str]:
     return lines
 
 
+def _format_stock_table(candidates: list[StockCandidate]) -> list[str]:
+    if not candidates:
+        return ["  (No qualifying stocks)"]
+
+    headers = [
+        ("Ticker", 6, "<"),
+        ("Price", 8, ">"),
+        ("MktCap$B", 8, ">"),
+        ("BounceEMA", 13, "<"),
+        ("Dist%", 6, ">"),
+        ("EMA20", 8, ">"),
+        ("EMA50", 8, ">"),
+        ("EMA200", 8, ">"),
+        ("3dChg%", 7, ">"),
+        ("RSI14", 5, ">"),
+        ("VolRat", 6, ">"),
+        ("Score", 5, ">"),
+        ("Notes", 24, "<"),
+    ]
+    header_line = "  " + " ".join(f"{name:{align}{w}}" for name, w, align in headers)
+    sep_line = "  " + "-" * (len(header_line) - 2)
+    lines = [header_line, sep_line]
+
+    for s in candidates:
+        notes_str = ",".join(s.notes) if s.notes else "-"
+        row_vals = [
+            (s.ticker, 6, "<"),
+            (f"{s.price:.2f}", 8, ">"),
+            (f"{s.market_cap_usd / 1e9:,.0f}", 8, ">"),
+            (s.bounce_ema_label, 13, "<"),
+            (f"{s.dist_from_ema_pct:+.1f}", 6, ">"),
+            (f"{s.ema_20:.2f}", 8, ">"),
+            (f"{s.ema_50:.2f}", 8, ">"),
+            (f"{s.ema_200:.2f}", 8, ">"),
+            (f"{s.change_3d_pct:+.1f}", 7, ">"),
+            (f"{s.rsi_14:.1f}", 5, ">"),
+            (f"{s.bounce_volume_ratio:.2f}", 6, ">"),
+            (f"{s.quality_score:.1f}", 5, ">"),
+            (notes_str, 24, "<"),
+        ]
+        lines.append("  " + " ".join(f"{val:{align}{w}}" for val, w, align in row_vals))
+    return lines
+
+
 def format_report(result: ScanResult, cfg: ScreenerConfig) -> str:
     """Render full text report grouped by strategy and ranked by descending POP%."""
     sgt_dt = result.run_time_utc.astimezone(ZoneInfo(cfg.general.display_timezone))
@@ -114,6 +158,8 @@ def format_report(result: ScanResult, cfg: ScreenerConfig) -> str:
     lines.append(f"Run Timestamp (SGT) : {sgt_dt.strftime('%Y-%m-%d %H:%M:%S %Z')} ({cfg.general.display_timezone})")
     lines.append(f"Run Timestamp (ET)  : {et_dt.strftime('%Y-%m-%d %H:%M:%S %Z')} ({cfg.general.market_timezone})")
     lines.append(f"Provider            : {result.provider_name}")
+    if result.latest_ohlcv_date is not None:
+        lines.append(f"Latest Price Date   : {result.latest_ohlcv_date.isoformat()}")
     if len(result.universe) > 15:
         preview = ", ".join(result.universe[:10])
         rem = len(result.universe) - 10
@@ -165,8 +211,50 @@ def format_report(result: ScanResult, cfg: ScreenerConfig) -> str:
         lines.append(f"=== {st.display_name.upper()} (Ranked by Descending POP%) [{len(cands)} candidate(s)]{suffix} ===")
         lines.extend(_format_candidate_table(shown))
 
+    if cfg.stock_filter.enabled or result.stock_candidates or result.stock_scanned_count > 0:
+        sf = cfg.stock_filter
+        emas_str = "/".join(f"EMA{p}" for p in sf.bounce_emas)
+        earn_note = f"NoEarnings<={sf.block_earnings_within_days}d" if sf.block_earnings_within_days > 0 else "NoEarnGate=Off"
+        vol_note = f"VolRat>={sf.min_bounce_volume_ratio:.2f}" if sf.min_bounce_volume_ratio > 0 else "VolRat=Advisory"
+        lines.append("")
+        lines.append("=" * 120)
+        lines.append("3. S&P 500 STOCKS FILTER (Large-Cap Bullish EMA Bounce — Ranked by Quality Score)")
+        lines.append(
+            f"   Rules: MktCap>=${sf.min_market_cap_usd/1e9:.0f}B | Price>=EMA200 | Bounce near {emas_str} | "
+            f"{sf.bullish_candles_count} Bullish Candles | EMA50>=EMA200={sf.require_ema50_above_ema200} | "
+            f"RSI [{sf.rsi_min:.0f}..{sf.rsi_max:.0f}] | {vol_note} | {earn_note}"
+        )
+        lines.append(
+            f"   Scanned (non-ETF): {result.stock_scanned_count} | Qualified: {len(result.stock_candidates)}"
+        )
+        lines.append("=" * 120)
+        sf_top = sf.report_top_n
+        sf_shown = (
+            result.stock_candidates[:sf_top]
+            if (sf_top > 0 and len(result.stock_candidates) > sf_top)
+            else result.stock_candidates
+        )
+        if len(sf_shown) < len(result.stock_candidates):
+            lines.append(f"  (showing top {len(sf_shown)} of {len(result.stock_candidates)})")
+        lines.extend(_format_stock_table(sf_shown))
+        if result.stock_rejections:
+            sf_counts: Counter[str] = Counter()
+            sf_samples: dict[str, set[str]] = defaultdict(set)
+            for rec in result.stock_rejections:
+                sf_counts[rec.reason_code] += 1
+                sf_samples[rec.reason_code].add(rec.ticker)
+            lines.append("")
+            lines.append("  Stock Filter Top Rejections:")
+            for code, cnt in sf_counts.most_common(8):
+                samples = ", ".join(sorted(sf_samples[code])[:6])
+                lines.append(f"    {code:<28} {cnt:>4}  {samples}")
+        stock_tickers = sorted({s.ticker for s in result.stock_candidates})
+        lines.append("")
+        lines.append(f"  FILTERED STOCKS ({len(stock_tickers)}):")
+        lines.append(f"  {','.join(stock_tickers) if stock_tickers else '(none)'}")
+
     lines.append("")
-    lines.append("3. AUDIT / REJECTION SUMMARY")
+    lines.append("4. AUDIT / REJECTION SUMMARY (Options)")
     lines.append("-" * 80)
     if not result.rejections:
         lines.append("  No rejections recorded.")
@@ -242,6 +330,10 @@ def export_json(result: ScanResult, path: str | Path) -> Path:
         "provider_warnings": result.provider_warnings,
         "universe": result.universe,
         "stage1_passed_counts": {k.value: v for k, v in result.stage1_passed_counts.items()},
+        "stock_candidates": [
+            {**asdict(s), "notes": list(s.notes)}
+            for s in result.stock_candidates
+        ],
         "candidates_by_strategy": {
             st.value: [
                 {
